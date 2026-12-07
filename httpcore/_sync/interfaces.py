@@ -91,7 +91,16 @@ class ConnectionInterface(RequestInterface):
     def info(self) -> str:
         raise NotImplementedError()  # pragma: nocover
 
-    def can_handle_request(self, origin: Origin) -> bool:
+    def can_handle_request(self, origin: Origin, scope: bytes | None = None) -> bool:
+        """
+        Return `True` if the connection can handle a request to the given
+        origin.
+
+        When HTTP/2 header scope isolation is enabled, `scope` is the
+        pre-resolved `h2_header_scope` group key, and a connection only
+        matches requests belonging to the same group. When scope isolation
+        is disabled `scope` is `None` and only the origin is considered.
+        """
         raise NotImplementedError()  # pragma: nocover
 
     def is_available(self) -> bool:

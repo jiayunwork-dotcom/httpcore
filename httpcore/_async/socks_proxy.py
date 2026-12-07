@@ -173,7 +173,11 @@ class AsyncSOCKSProxy(AsyncConnectionPool):  # pragma: nocover
         else:
             self._proxy_auth = None
 
-    def create_connection(self, origin: Origin) -> AsyncConnectionInterface:
+    def create_connection(
+        self, origin: Origin, scope: bytes | None = None
+    ) -> AsyncConnectionInterface:
+        # Scope isolation is rejected for proxied pools, so `scope` is always
+        # `None` here. The parameter matches the base pool signature.
         return AsyncSocks5Connection(
             proxy_origin=self._proxy_url.origin,
             remote_origin=origin,
@@ -298,7 +302,10 @@ class AsyncSocks5Connection(AsyncConnectionInterface):
 
         return await self._connection.handle_async_request(request)
 
-    def can_handle_request(self, origin: Origin) -> bool:
+    def can_handle_request(self, origin: Origin, scope: bytes | None = None) -> bool:
+        # HTTP/2 header scope isolation is rejected for proxied pools,
+        # so `scope` is always `None` here. The parameter is accepted to
+        # match the pool's scope-aware connection matching call.
         return origin == self._remote_origin
 
     async def aclose(self) -> None:

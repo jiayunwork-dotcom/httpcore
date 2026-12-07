@@ -48,6 +48,7 @@ class HTTPConnection(ConnectionInterface):
         uds: str | None = None,
         network_backend: NetworkBackend | None = None,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
+        h2_header_scope: bytes | None = None,
     ) -> None:
         self._origin = origin
         self._ssl_context = ssl_context
@@ -57,6 +58,10 @@ class HTTPConnection(ConnectionInterface):
         self._retries = retries
         self._local_address = local_address
         self._uds = uds
+        # The resolved h2_header_scope group that this connection is dedicated
+        # to when pool-level HTTP/2 header isolation is enabled. `None` means
+        # the connection is not scope-partitioned (the default behaviour).
+        self._h2_header_scope = h2_header_scope
 
         self._network_backend: NetworkBackend = (
             SyncBackend() if network_backend is None else network_backend
@@ -164,8 +169,12 @@ class HTTPConnection(ConnectionInterface):
                 with Trace("retry", logger, request, kwargs) as trace:
                     self._network_backend.sleep(delay)
 
-    def can_handle_request(self, origin: Origin) -> bool:
-        return origin == self._origin
+    def can_handle_request(self, origin: Origin, scope: bytes | None = None) -> bool:
+        if origin != self._origin:
+            return False
+        if scope is not None and scope != self._h2_header_scope:
+            return False
+        return True
 
     def close(self) -> None:
         if self._connection is not None:

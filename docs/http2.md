@@ -134,6 +134,31 @@ This is managed by disabling HTTP/1.1 support on the connection pool:
 pool = httpcore.ConnectionPool(http1=False, http2=True)
 ```
 
+## Isolating header compression by group
+
+HTTP/2 header compression state (the HPACK dynamic table) is per connection.
+If several business groups share one pool against the same site and their
+compression histories must not be shared, enable per-group isolation:
+
+```python
+pool = httpcore.ConnectionPool(http2=True, isolate_h2_headers=True)
+
+pool.request(
+    "GET",
+    "https://example.com/",
+    extensions={"h2_header_scope": b"team-a"},
+)
+```
+
+Each group name is 1–64 bytes of ASCII letters, digits, `.`, `_` or `-`
+(case sensitive); requests without the extension use an independent default
+group. Each group gets its own connections and therefore its own HPACK state,
+while the pool still enforces `max_connections`, reuses connections within a
+group, and falls back to HTTP/1.1 when ALPN negotiates it. Invalid pool
+configuration or request values raise `ValueError` before any network data is
+sent. See [Connection Pools — Isolating HTTP/2 header compression by group](connection-pools.md#isolating-http2-header-compression-by-group)
+for the full rules and the async (`AsyncConnectionPool`) usage.
+
 ## Request & response headers
 
 Because HTTP/2 frames the requests and responses somewhat differently to HTTP/1.1, there is a difference in some of the headers that are used.

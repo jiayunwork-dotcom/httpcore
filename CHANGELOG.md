@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+- Add `isolate_h2_headers` option to `ConnectionPool` and `AsyncConnectionPool`. When enabled together with `http2=True`, HTTP/2 header compression history is isolated per request group selected via the `h2_header_scope` request extension (1–64 ASCII `bytes` characters from `[A-Za-z0-9._-]`, case sensitive; requests without the extension use an independent default group). Each group is served by dedicated connections, so HPACK dynamic-table state never crosses groups, while `max_connections`, pool timeouts, concurrency and HTTP/1.1 ALPN fallback keep their existing semantics. Invalid pool configuration or requests raise `ValueError` before any network bytes are sent.
+
 ## Version 1.0.9 (April 24th, 2025)
 
 - Resolve https://github.com/advisories/GHSA-vqfr-h8mv-ghfj with h11 dependency update. (#1008)

@@ -261,7 +261,9 @@ class AsyncHTTP11Connection(AsyncConnectionInterface):
     # the connection, allowing for a connection pooling implementation to
     # determine when to reuse and when to close the connection...
 
-    def can_handle_request(self, origin: Origin) -> bool:
+    def can_handle_request(self, origin: Origin, scope: bytes | None = None) -> bool:
+        # Scope partitioning is enforced by the owning HTTPConnection wrapper;
+        # this inner connection is dedicated to a single origin (and scope).
         return origin == self._origin
 
     def is_available(self) -> bool:

@@ -173,7 +173,11 @@ class SOCKSProxy(ConnectionPool):  # pragma: nocover
         else:
             self._proxy_auth = None
 
-    def create_connection(self, origin: Origin) -> ConnectionInterface:
+    def create_connection(
+        self, origin: Origin, scope: bytes | None = None
+    ) -> ConnectionInterface:
+        # Scope isolation is rejected for proxied pools, so `scope` is always
+        # `None` here. The parameter matches the base pool signature.
         return Socks5Connection(
             proxy_origin=self._proxy_url.origin,
             remote_origin=origin,
@@ -298,7 +302,10 @@ class Socks5Connection(ConnectionInterface):
 
         return self._connection.handle_request(request)
 
-    def can_handle_request(self, origin: Origin) -> bool:
+    def can_handle_request(self, origin: Origin, scope: bytes | None = None) -> bool:
+        # HTTP/2 header scope isolation is rejected for proxied pools,
+        # so `scope` is always `None` here. The parameter is accepted to
+        # match the pool's scope-aware connection matching call.
         return origin == self._remote_origin
 
     def close(self) -> None:

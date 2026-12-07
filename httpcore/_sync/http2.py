@@ -60,6 +60,10 @@ class HTTP2Connection(ConnectionInterface):
         self._state_lock = Lock()
         self._read_lock = Lock()
         self._write_lock = Lock()
+        # Serializes HPACK header block encoding (and enqueueing the resulting
+        # HEADERS frame) so that the encoder's dynamic table state and the order
+        # of header blocks on the wire stay consistent for concurrent streams.
+        self._headers_lock = Lock()
         self._sent_connection_init = False
         self._used_all_stream_ids = False
         self._connection_error = False
@@ -130,18 +134,26 @@ class HTTP2Connection(ConnectionInterface):
 
         self._max_streams_semaphore.acquire()
 
+        stream_id: int | None = None
         try:
-            stream_id = self._h2_state.get_next_available_stream_id()
-            self._events[stream_id] = []
-        except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
-            self._used_all_stream_ids = True
-            self._request_count -= 1
-            raise ConnectionNotAvailable()
+            # Stream id allocation and HEADERS encoding/enqueueing must be a
+            # single critical section. h2's stream id allocator does not advance
+            # until the headers are actually sent, so allocating outside this
+            # lock could hand the same stream id to two concurrent requests.
+            with self._headers_lock:
+                try:
+                    stream_id = self._h2_state.get_next_available_stream_id()
+                    self._events[stream_id] = []
+                except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
+                    self._used_all_stream_ids = True
+                    self._request_count -= 1
+                    raise ConnectionNotAvailable()
 
-        try:
-            kwargs = {"request": request, "stream_id": stream_id}
-            with Trace("send_request_headers", logger, request, kwargs):
-                self._send_request_headers(request=request, stream_id=stream_id)
+                kwargs = {"request": request, "stream_id": stream_id}
+                with Trace("send_request_headers", logger, request, kwargs):
+                    self._send_request_headers(
+                        request=request, stream_id=stream_id
+                    )
             with Trace("send_request_body", logger, request, kwargs):
                 self._send_request_body(request=request, stream_id=stream_id)
             with Trace(
@@ -163,10 +175,11 @@ class HTTP2Connection(ConnectionInterface):
                 },
             )
         except BaseException as exc:  # noqa: PIE786
-            with ShieldCancellation():
-                kwargs = {"stream_id": stream_id}
-                with Trace("response_closed", logger, request, kwargs):
-                    self._response_closed(stream_id=stream_id)
+            if stream_id is not None:
+                with ShieldCancellation():
+                    kwargs = {"stream_id": stream_id}
+                    with Trace("response_closed", logger, request, kwargs):
+                        self._response_closed(stream_id=stream_id)
 
             if isinstance(exc, h2.exceptions.ProtocolError):
                 # One case where h2 can raise a protocol error is when a
@@ -505,7 +518,9 @@ class HTTP2Connection(ConnectionInterface):
 
     # Interface for connection pooling...
 
-    def can_handle_request(self, origin: Origin) -> bool:
+    def can_handle_request(self, origin: Origin, scope: bytes | None = None) -> bool:
+        # Scope partitioning is enforced by the owning HTTPConnection wrapper;
+        # this inner connection is dedicated to a single origin (and scope).
         return origin == self._origin
 
     def is_available(self) -> bool:

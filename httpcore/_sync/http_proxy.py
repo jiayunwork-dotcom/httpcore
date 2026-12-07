@@ -143,7 +143,11 @@ class HTTPProxy(ConnectionPool):  # pragma: nocover
                 (b"Proxy-Authorization", authorization)
             ] + self._proxy_headers
 
-    def create_connection(self, origin: Origin) -> ConnectionInterface:
+    def create_connection(
+        self, origin: Origin, scope: bytes | None = None
+    ) -> ConnectionInterface:
+        # Scope isolation is rejected for proxied pools, so `scope` is always
+        # `None` here. The parameter matches the base pool signature.
         if origin.scheme == b"http":
             return ForwardHTTPConnection(
                 proxy_origin=self._proxy_url.origin,
@@ -205,7 +209,10 @@ class ForwardHTTPConnection(ConnectionInterface):
         )
         return self._connection.handle_request(proxy_request)
 
-    def can_handle_request(self, origin: Origin) -> bool:
+    def can_handle_request(self, origin: Origin, scope: bytes | None = None) -> bool:
+        # HTTP/2 header scope isolation is rejected for proxied pools,
+        # so `scope` is always `None` here. The parameter is accepted to
+        # match the pool's scope-aware connection matching call.
         return origin == self._remote_origin
 
     def close(self) -> None:
@@ -342,7 +349,10 @@ class TunnelHTTPConnection(ConnectionInterface):
                 self._connected = True
         return self._connection.handle_request(request)
 
-    def can_handle_request(self, origin: Origin) -> bool:
+    def can_handle_request(self, origin: Origin, scope: bytes | None = None) -> bool:
+        # HTTP/2 header scope isolation is rejected for proxied pools,
+        # so `scope` is always `None` here. The parameter is accepted to
+        # match the pool's scope-aware connection matching call.
         return origin == self._remote_origin
 
     def close(self) -> None:

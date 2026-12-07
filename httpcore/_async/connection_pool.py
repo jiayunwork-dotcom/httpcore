@@ -8,6 +8,10 @@ import typing
 from .._backends.auto import AutoBackend
 from .._backends.base import SOCKET_OPTION, AsyncNetworkBackend
 from .._exceptions import ConnectionNotAvailable, UnsupportedProtocol
+from .._h2_scope import (
+    H2_HEADER_SCOPE_EXTENSION,
+    validate_h2_header_scope,
+)
 from .._models import Origin, Proxy, Request, Response
 from .._synchronization import AsyncEvent, AsyncShieldCancellation, AsyncThreadLock
 from .connection import AsyncHTTPConnection
@@ -15,8 +19,13 @@ from .interfaces import AsyncConnectionInterface, AsyncRequestInterface
 
 
 class AsyncPoolRequest:
-    def __init__(self, request: Request) -> None:
+    def __init__(self, request: Request, scope: bytes | None = None) -> None:
         self.request = request
+        # The header compression group resolved BEFORE the request was queued.
+        # It is fixed for the lifetime of this pool request and is used for
+        # connection assignment and for selecting the group's HTTP/2 compression
+        # history, even if the caller mutates `request.extensions` while queued.
+        self.scope = scope
         self.connection: AsyncConnectionInterface | None = None
         self._connection_acquired = AsyncEvent()
 
@@ -59,6 +68,7 @@ class AsyncConnectionPool(AsyncRequestInterface):
         uds: str | None = None,
         network_backend: AsyncNetworkBackend | None = None,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
+        isolate_h2_headers: bool = False,
     ) -> None:
         """
         A connection pool for making HTTP requests.
@@ -67,6 +77,7 @@ class AsyncConnectionPool(AsyncRequestInterface):
             ssl_context: An SSL context to use for verifying connections.
                 If not specified, the default `httpcore.default_ssl_context()`
                 will be used.
+            proxy: A proxy configuration to use for connecting through a proxy.
             max_connections: The maximum number of concurrent HTTP connections that
                 the pool should allow. Any attempt to send a request on a pool that
                 would exceed this amount will block until a connection is available.
@@ -88,6 +99,21 @@ class AsyncConnectionPool(AsyncRequestInterface):
             network_backend: A backend instance to use for handling network I/O.
             socket_options: Socket options that have to be included
              in the TCP socket when the connection was established.
+            isolate_h2_headers: When `True`, HTTP/2 header compression history is
+                isolated per request group. Requests select their group with the
+                `"h2_header_scope"` request extension, e.g.
+                `extensions={"h2_header_scope": b"team-a"}`. Group names are
+                1 to 64 byte `bytes` values containing only ASCII letters, digits,
+                `.`, `_` or `-`, and are case sensitive. Requests without the
+                extension use an independent default group. Each group is served by
+                its own connections, so HPACK dynamic table state never crosses
+                groups. This requires `http2=True`, direct (non-proxied) HTTPS
+                connections, and every request must use an `https://` URL with a
+                valid group name. Invalid configuration or requests raise
+                `ValueError` before any network bytes are sent. When `False`
+                (the default) behaviour is unchanged and the extension is ignored.
+                HTTP/1.1 connections negotiated via ALPN continue to work normally
+                when this option is enabled.
         """
         self._ssl_context = ssl_context
         self._proxy = proxy
@@ -115,6 +141,17 @@ class AsyncConnectionPool(AsyncRequestInterface):
         )
         self._socket_options = socket_options
 
+        self._isolate_h2_headers = bool(isolate_h2_headers)
+        if self._isolate_h2_headers:
+            if proxy is not None:
+                raise ValueError(
+                    "isolate_h2_headers=True is not supported when a proxy "
+                    "is configured. HTTP/2 header scope isolation requires "
+                    "direct HTTPS connections."
+                )
+            if not http2:
+                raise ValueError("isolate_h2_headers=True requires http2=True.")
+
         # The mutable state on a connection pool is the queue of incoming requests,
         # and the set of connections that are servicing those requests.
         self._connections: list[AsyncConnectionInterface] = []
@@ -125,7 +162,9 @@ class AsyncConnectionPool(AsyncRequestInterface):
         # in which case it is a no-op.
         self._optional_thread_lock = AsyncThreadLock()
 
-    def create_connection(self, origin: Origin) -> AsyncConnectionInterface:
+    def create_connection(
+        self, origin: Origin, scope: bytes | None = None
+    ) -> AsyncConnectionInterface:
         if self._proxy is not None:
             if self._proxy.url.scheme in (b"socks5", b"socks5h"):
                 from .socks_proxy import AsyncSocks5Connection
@@ -176,6 +215,7 @@ class AsyncConnectionPool(AsyncRequestInterface):
             uds=self._uds,
             network_backend=self._network_backend,
             socket_options=self._socket_options,
+            h2_header_scope=scope,
         )
 
     @property
@@ -212,12 +252,28 @@ class AsyncConnectionPool(AsyncRequestInterface):
                 f"Request URL has an unsupported protocol '{scheme}://'."
             )
 
+        if self._isolate_h2_headers:
+            # Resolve the group NOW, before the request is queued. The value is
+            # captured on the PoolRequest and is used for both connection
+            # assignment and the HTTP/2 compression context, so mutating the
+            # caller's extensions while the request is waiting has no effect.
+            scope = validate_h2_header_scope(
+                request.extensions.get(H2_HEADER_SCOPE_EXTENSION)
+            )
+            if request.url.scheme != b"https":
+                raise ValueError(
+                    "isolate_h2_headers=True only supports HTTPS 'https://' "
+                    f"URLs, got '{scheme}://'."
+                )
+        else:
+            scope = None
+
         timeouts = request.extensions.get("timeout", {})
         timeout = timeouts.get("pool", None)
 
         with self._optional_thread_lock:
             # Add the incoming request to our request queue.
-            pool_request = AsyncPoolRequest(request)
+            pool_request = AsyncPoolRequest(request, scope=scope)
             self._requests.append(pool_request)
 
         try:
@@ -302,10 +358,14 @@ class AsyncConnectionPool(AsyncRequestInterface):
         queued_requests = [request for request in self._requests if request.is_queued()]
         for pool_request in queued_requests:
             origin = pool_request.request.url.origin
+            # Scope isolation keys connections by (origin, h2_header_scope).
+            # The scope is the one captured when the request was enqueued.
+            scope = pool_request.scope
             available_connections = [
                 connection
                 for connection in self._connections
-                if connection.can_handle_request(origin) and connection.is_available()
+                if connection.can_handle_request(origin, scope=scope)
+                and connection.is_available()
             ]
             idle_connections = [
                 connection for connection in self._connections if connection.is_idle()
@@ -323,7 +383,7 @@ class AsyncConnectionPool(AsyncRequestInterface):
                 pool_request.assign_to_connection(connection)
             elif len(self._connections) < self._max_connections:
                 # log: "creating new connection"
-                connection = self.create_connection(origin)
+                connection = self.create_connection(origin, scope=scope)
                 self._connections.append(connection)
                 pool_request.assign_to_connection(connection)
             elif idle_connections:
@@ -332,7 +392,7 @@ class AsyncConnectionPool(AsyncRequestInterface):
                 self._connections.remove(connection)
                 closing_connections.append(connection)
                 # log: "creating new connection"
-                connection = self.create_connection(origin)
+                connection = self.create_connection(origin, scope=scope)
                 self._connections.append(connection)
                 pool_request.assign_to_connection(connection)
 

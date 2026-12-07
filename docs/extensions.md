@@ -86,6 +86,33 @@ r = httpcore.request(
 )
 ```
 
+### `"h2_header_scope"`
+
+Selects the business group whose isolated HTTP/2 header compression history
+should be used for the request. This extension is only honoured when the
+connection pool was constructed with `http2=True, isolate_h2_headers=True`;
+otherwise it is ignored and behaviour is unchanged.
+
+The value must be a `bytes` group name of 1 to 64 ASCII characters from
+`[A-Za-z0-9._-]`; matching is case sensitive. Requests that omit the
+extension use an independent default group.
+
+```python
+with httpcore.ConnectionPool(http2=True, isolate_h2_headers=True) as pool:
+    response = pool.request(
+        "GET",
+        "https://example.com/",
+        extensions={"h2_header_scope": b"team-a"},
+    )
+```
+
+When isolation is enabled, a malformed scope value, a non-`https://` URL, a
+proxy-configured pool or `http2=False` all raise `ValueError` before any network
+bytes are sent. See
+[Connection Pools — Isolating HTTP/2 header compression by group](connection-pools.md#isolating-http2-header-compression-by-group)
+for the full behaviour, including the async `AsyncConnectionPool` usage and
+`max_connections` semantics.
+
 ### `"trace"`
 
 The trace extension allows a callback handler to be installed to monitor the internal
